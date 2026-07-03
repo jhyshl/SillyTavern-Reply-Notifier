@@ -1,6 +1,6 @@
 const EXTENSION_NAME = 'st-reply-notifier';
 const SETTINGS_KEY = 'st_reply_notifier_settings_v1';
-const SW_VERSION = '1.0.0';
+const SW_VERSION = '1.1.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
@@ -10,6 +10,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     showCharacterName: true,
     useAvatar: true,
     notifyQuiet: false,
+    forceOpenOnMobile: true,
     autoCloseSeconds: 10,
 });
 
@@ -58,6 +59,15 @@ function toast(message, type = 'info') {
 
 function isPageInBackground() {
     return document.visibilityState !== 'visible' || !document.hasFocus();
+}
+
+function isMobileDevice() {
+    return navigator.userAgentData?.mobile === true
+        || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+}
+
+function getCurrentPageUrl() {
+    return `${location.origin}${location.pathname}${location.search}${location.hash}`;
 }
 
 function normalizeGenerationType(value) {
@@ -169,18 +179,43 @@ function buildNotificationPayload(messageId, message, context) {
             silent: Boolean(settings.silent),
             tag: `st-reply-${messageId}`,
             renotify: false,
-            requireInteraction: false,
+            requireInteraction: isMobileDevice(),
+            actions: isMobileDevice() ? [{ action: 'open', title: '打开酒馆' }] : undefined,
             data: {
-                url: location.href,
+                url: getCurrentPageUrl(),
                 messageId,
+                forceOpen: Boolean(settings.forceOpenOnMobile && isMobileDevice()),
             },
         },
     };
 }
 
+function waitForActiveWorker(registration, timeoutMs = 8000) {
+    if (registration?.active) return Promise.resolve(registration);
+
+    const worker = registration?.installing || registration?.waiting;
+    if (!worker) return Promise.resolve(registration);
+
+    return new Promise(resolve => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve(registration);
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        worker.addEventListener('statechange', () => {
+            if (worker.state === 'activated' || registration.active) {
+                clearTimeout(timer);
+                finish();
+            }
+        });
+    });
+}
+
 async function ensureServiceWorker() {
     if (!('serviceWorker' in navigator) || !window.isSecureContext) return null;
-    if (serviceWorkerRegistration) return serviceWorkerRegistration;
+    if (serviceWorkerRegistration?.active) return serviceWorkerRegistration;
 
     try {
         const workerUrl = new URL(`./sw.js?v=${encodeURIComponent(SW_VERSION)}`, import.meta.url);
@@ -188,9 +223,10 @@ async function ensureServiceWorker() {
             updateViaCache: 'none',
         });
         serviceWorkerRegistration.update().catch(() => {});
+        await waitForActiveWorker(serviceWorkerRegistration);
         return serviceWorkerRegistration;
     } catch (error) {
-        console.warn(`[${EXTENSION_NAME}] Service Worker 注册失败，将尝试普通通知。`, error);
+        console.warn(`[${EXTENSION_NAME}] Service Worker 注册失败。`, error);
         return null;
     }
 }
@@ -204,10 +240,14 @@ async function showSystemNotification(title, options) {
     }
 
     const registration = await ensureServiceWorker();
-    if (registration?.showNotification) {
+    if (registration?.active && registration?.showNotification) {
         await registration.showNotification(title, options);
         scheduleServiceWorkerNotificationClose(registration, options.tag);
         return;
+    }
+
+    if (isMobileDevice()) {
+        throw new Error('移动端 Service Worker 未就绪，无法可靠显示系统通知。请刷新酒馆后重新测试。');
     }
 
     const notification = new Notification(title, options);
@@ -250,17 +290,22 @@ async function notifyCandidate(candidate) {
     const context = getContext();
     if (!context || !candidate) return;
 
+    // 手机浏览器从后台恢复时，积压事件可能刚好在页面回到前台前执行。
+    // 延迟后再次检查可见性，避免用户打开酒馆才收到迟到通知。
+    await new Promise(resolve => setTimeout(resolve, 500));
+
     const messageId = Number(candidate.messageId);
     const message = context.chat?.[messageId] ?? candidate.message;
     const type = candidate.type || generationType;
     if (!canNotifyMessage(message, type)) return;
 
     const key = getMessageFingerprint(messageId, message, context);
-    if (!rememberNotification(key)) return;
+    if (!key || notifiedKeys.has(key)) return;
 
     const { title, options } = buildNotificationPayload(messageId, message, context);
     try {
         await showSystemNotification(title, options);
+        rememberNotification(key);
     } catch (error) {
         console.warn(`[${EXTENSION_NAME}] 通知发送失败。`, error);
         updateStatusUI();
@@ -409,7 +454,9 @@ function getEnvironmentStatus() {
     return {
         level: 'good',
         label: '通知已就绪',
-        detail: '酒馆页面仍在运行时，后台完成回复会弹出系统通知。',
+        detail: isMobileDevice()
+            ? '移动端通知已就绪；若系统冻结浏览器，前端扩展仍可能延迟到恢复后才执行。'
+            : '酒馆页面仍在运行时，后台完成回复会弹出系统通知。',
     };
 }
 
@@ -487,6 +534,10 @@ function createSettingsPanel() {
                 <input id="st-rn-quiet" type="checkbox">
                 <span>安静生成/隐藏生成也通知</span>
             </label>
+            <label class="checkbox_label" for="st-rn-force-open">
+                <input id="st-rn-force-open" type="checkbox">
+                <span>手机点击通知时强制打开酒馆页面</span>
+            </label>
 
             <label class="st-rn-number-row" for="st-rn-close-seconds">
                 <span>自动关闭通知</span>
@@ -513,6 +564,7 @@ function createSettingsPanel() {
     bindCheckbox('#st-rn-show-name', 'showCharacterName');
     bindCheckbox('#st-rn-avatar', 'useAvatar');
     bindCheckbox('#st-rn-quiet', 'notifyQuiet');
+    bindCheckbox('#st-rn-force-open', 'forceOpenOnMobile');
 
     const secondsInput = document.querySelector('#st-rn-close-seconds');
     secondsInput.value = String(settings.autoCloseSeconds);
