@@ -1,6 +1,6 @@
 const EXTENSION_NAME = 'st-reply-notifier';
 const SETTINGS_KEY = 'st_reply_notifier_settings_v1';
-const SW_VERSION = '1.1.1';
+const SW_VERSION = '1.1.2';
 
 const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
@@ -286,38 +286,84 @@ function canNotifyMessage(message, type) {
     return true;
 }
 
+function resolveMessageCandidate(messageId, type = '') {
+    const context = getContext();
+    if (!context) return null;
+
+    let rawId = messageId;
+    let rawType = type;
+
+    // 兼容部分酒馆版本或第三方包装器把事件参数装进对象的情况。
+    if (messageId && typeof messageId === 'object') {
+        rawId = messageId.messageId ?? messageId.message_id ?? messageId.id ?? messageId.index;
+        rawType = messageId.type ?? messageId.generationType ?? type;
+    }
+
+    const numericId = Number(rawId);
+    if (Number.isInteger(numericId) && numericId >= 0) {
+        const message = context.chat?.[numericId];
+        if (message && !message.is_user && !message.is_system) {
+            return {
+                messageId: numericId,
+                message,
+                type: normalizeGenerationType(rawType) || generationType,
+            };
+        }
+    }
+
+    const latest = getLatestAssistantMessage(context);
+    if (!latest) return null;
+    return {
+        ...latest,
+        type: normalizeGenerationType(rawType) || generationType,
+    };
+}
+
 async function notifyCandidate(candidate) {
     const context = getContext();
-    if (!context || !candidate) return;
-
-    // 手机浏览器从后台恢复时，积压事件可能刚好在页面回到前台前执行。
-    // 延迟后再次检查可见性，避免用户打开酒馆才收到迟到通知。
-    await new Promise(resolve => setTimeout(resolve, 500));
+    if (!context || !candidate) return false;
 
     const messageId = Number(candidate.messageId);
     const message = context.chat?.[messageId] ?? candidate.message;
     const type = candidate.type || generationType;
-    if (!canNotifyMessage(message, type)) return;
+    if (!canNotifyMessage(message, type)) return false;
 
     const key = getMessageFingerprint(messageId, message, context);
-    if (!key || notifiedKeys.has(key)) return;
+    if (!key || notifiedKeys.has(key)) return false;
 
     const { title, options } = buildNotificationPayload(messageId, message, context);
     try {
+        // 不再额外等待 500ms。部分 Android 会在后台迅速冻结定时器，
+        // 导致生成事件已经触发，但真正的通知任务永远等不到执行。
         await showSystemNotification(title, options);
         rememberNotification(key);
+        return true;
     } catch (error) {
         console.warn(`[${EXTENSION_NAME}] 通知发送失败。`, error);
         updateStatusUI();
+        return false;
     }
 }
 
-function scheduleFlush(delay = 350) {
+function flushPendingNow() {
     clearTimeout(flushTimer);
+    flushTimer = null;
+    const candidate = pendingMessage;
+    pendingMessage = null;
+    if (candidate) void notifyCandidate(candidate);
+}
+
+function scheduleFlush(delay = 120) {
+    clearTimeout(flushTimer);
+
+    // 页面已经在后台时绝不使用 setTimeout 延迟，因为移动端会冻结后台定时器。
+    if (isPageInBackground()) {
+        flushPendingNow();
+        return;
+    }
+
     flushTimer = setTimeout(() => {
-        const candidate = pendingMessage;
-        pendingMessage = null;
-        notifyCandidate(candidate);
+        flushPendingNow();
     }, delay);
 }
 
@@ -334,22 +380,31 @@ function onGenerationStarted(type) {
 }
 
 function onMessageReceived(messageId, type) {
-    const context = getContext();
-    const numericId = Number(messageId);
-    const message = context?.chat?.[numericId];
-    if (!message || message.is_user || message.is_system) return;
+    const candidate = resolveMessageCandidate(messageId, type);
+    if (!candidate) return;
 
-    pendingMessage = {
-        messageId: numericId,
-        message,
-        type: normalizeGenerationType(type) || generationType,
-    };
+    pendingMessage = candidate;
 
+    // 非生成状态下收到最终消息/渲染事件，后台时立即通知。
     if (!isGenerating) scheduleFlush();
 }
 
-function onGenerationEnded() {
+function onCharacterMessageRendered(messageId, type) {
+    onMessageReceived(messageId, type);
+}
+
+function onMessageUpdated(messageId, type) {
+    const candidate = resolveMessageCandidate(messageId, type);
+    if (!candidate) return;
+    pendingMessage = candidate;
+
+    // 部分版本在流式完成后只发 MESSAGE_UPDATED；生成结束后立即兜底。
+    if (!isGenerating) scheduleFlush();
+}
+
+function onGenerationEnded(type) {
     isGenerating = false;
+    generationType = normalizeGenerationType(type) || generationType;
 
     if (!pendingMessage) {
         const latest = getLatestAssistantMessage();
@@ -364,7 +419,14 @@ function onGenerationEnded() {
         }
     }
 
-    scheduleFlush(450);
+    // 生成结束事件触发时直接发送，不再等待 450ms + 500ms。
+    // 这是 v1.1.2 的核心修复，避免 Android 后台冻结延迟任务。
+    scheduleFlush(0);
+}
+
+function onGenerationStopped(type) {
+    // 手动停止后，当前已经落入聊天记录的角色回复也视为完成。
+    onGenerationEnded(type);
 }
 
 async function requestPermissionFromUser() {
@@ -597,8 +659,17 @@ function registerEvents() {
     if (event_types.MESSAGE_RECEIVED) {
         eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
     }
+    if (event_types.CHARACTER_MESSAGE_RENDERED) {
+        eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, onCharacterMessageRendered);
+    }
+    if (event_types.MESSAGE_UPDATED) {
+        eventSource.on(event_types.MESSAGE_UPDATED, onMessageUpdated);
+    }
     if (event_types.GENERATION_ENDED) {
         eventSource.on(event_types.GENERATION_ENDED, onGenerationEnded);
+    }
+    if (event_types.GENERATION_STOPPED) {
+        eventSource.on(event_types.GENERATION_STOPPED, onGenerationStopped);
     }
 }
 
