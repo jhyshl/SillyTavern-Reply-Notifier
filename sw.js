@@ -6,67 +6,69 @@ self.addEventListener('activate', event => {
     event.waitUntil(self.clients.claim());
 });
 
-async function focusClient(client, targetUrl) {
+function normalizeUrl(value) {
     try {
-        if (client.url !== targetUrl && 'navigate' in client) {
-            await client.navigate(targetUrl);
-        }
+        return new URL(value, self.location.origin);
     } catch {
-        // 某些移动浏览器不允许对未受本 worker 控制的页面执行 navigate。
+        return new URL(self.location.origin);
     }
-
-    try {
-        if ('focus' in client) {
-            return await client.focus();
-        }
-    } catch {
-        // 继续尝试 openWindow。
-    }
-
-    return null;
 }
 
-async function openTarget(targetUrl, forceOpen) {
+function scoreClient(client, target) {
+    try {
+        const url = new URL(client.url);
+        if (url.origin !== target.origin) return -1;
+
+        let score = 0;
+        if (url.href === target.href) score += 100;
+        if (url.pathname === target.pathname) score += 40;
+        if (url.search === target.search) score += 10;
+        if (client.focused) score += 8;
+        if (client.visibilityState === 'visible') score += 4;
+        return score;
+    } catch {
+        return -1;
+    }
+}
+
+async function focusExistingClient(targetUrl) {
+    const target = normalizeUrl(targetUrl);
     const windowClients = await self.clients.matchAll({
         type: 'window',
         includeUncontrolled: true,
     });
 
-    // 手机端优先从 notificationclick 直接打开页面。
-    // Chrome for Android 可能复用已安装的独立网页应用，也可能新开标签页。
-    if (forceOpen && self.clients.openWindow) {
+    const candidates = windowClients
+        .map(client => ({ client, score: scoreClient(client, target) }))
+        .filter(item => item.score >= 0)
+        .sort((a, b) => b.score - a.score);
+
+    for (const { client } of candidates) {
         try {
-            const opened = await self.clients.openWindow(targetUrl);
-            if (opened) {
-                try {
-                    return await opened.focus();
-                } catch {
-                    return opened;
-                }
-            }
+            // 只聚焦，不调用 navigate()，避免酒馆页面被重新加载。
+            const focused = await client.focus();
+            return focused || client;
         } catch {
-            // 失败后继续寻找已存在的同源页面。
+            // 已找到原页面但浏览器拒绝聚焦时，不再 openWindow，避免新开页面导致刷新。
         }
     }
 
-    const exactClient = windowClients.find(client => client.url === targetUrl);
-    if (exactClient) {
-        const focused = await focusClient(exactClient, targetUrl);
-        if (focused) return focused;
-    }
+    return null;
+}
 
-    for (const client of windowClients) {
+async function handleNotificationClick(data) {
+    const targetUrl = data?.url || self.location.origin;
+
+    const existing = await focusExistingClient(targetUrl);
+    if (existing) return existing;
+
+    // 仅在确实找不到任何已打开的同源酒馆页面时才新开。
+    if (data?.openIfMissing !== false && self.clients.openWindow) {
         try {
-            if (new URL(client.url).origin !== self.location.origin) continue;
-            const focused = await focusClient(client, targetUrl);
-            if (focused) return focused;
+            return await self.clients.openWindow(targetUrl);
         } catch {
-            // 忽略无效客户端，继续查找。
+            return null;
         }
-    }
-
-    if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
     }
 
     return null;
@@ -74,10 +76,5 @@ async function openTarget(targetUrl, forceOpen) {
 
 self.addEventListener('notificationclick', event => {
     event.notification.close();
-
-    const data = event.notification.data || {};
-    const targetUrl = data.url || self.location.origin;
-    const forceOpen = Boolean(data.forceOpen);
-
-    event.waitUntil(openTarget(targetUrl, forceOpen));
+    event.waitUntil(handleNotificationClick(event.notification.data || {}));
 });

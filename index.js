@@ -1,6 +1,6 @@
 const EXTENSION_NAME = 'st-reply-notifier';
 const SETTINGS_KEY = 'st_reply_notifier_settings_v1';
-const SW_VERSION = '1.1.0';
+const SW_VERSION = '1.1.1';
 
 const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
@@ -184,7 +184,7 @@ function buildNotificationPayload(messageId, message, context) {
             data: {
                 url: getCurrentPageUrl(),
                 messageId,
-                forceOpen: Boolean(settings.forceOpenOnMobile && isMobileDevice()),
+                openIfMissing: Boolean(settings.forceOpenOnMobile && isMobileDevice()),
             },
         },
     };
@@ -536,7 +536,7 @@ function createSettingsPanel() {
             </label>
             <label class="checkbox_label" for="st-rn-force-open">
                 <input id="st-rn-force-open" type="checkbox">
-                <span>手机点击通知时强制打开酒馆页面</span>
+                <span>点击通知时优先唤醒原页面；找不到时才新开</span>
             </label>
 
             <label class="st-rn-number-row" for="st-rn-close-seconds">
@@ -551,7 +551,7 @@ function createSettingsPanel() {
             </div>
 
             <div class="st-rn-note">
-                手机系统若彻底冻结或杀掉浏览器标签页，普通前端扩展无法继续接收生成完成事件。建议允许浏览器后台运行，并使用 HTTPS 打开酒馆。
+                点击通知会优先聚焦已经打开的酒馆，不再主动导航或重载。若手机系统已经回收酒馆页面，只能重新打开，此时刷新无法避免。
             </div>
         </div>
     `;
